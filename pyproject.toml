@@ -1,0 +1,16 @@
+[project]
+name = "zip-drive-ratio"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=2.0.1",
+    "geopandas>=1.2.0",
+    "h3>=4.5.1",
+    "matplotlib>=3.11.2",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
+    "pyogrio>=0.13.0",
+    "scikit-learn>=1.9.1",
+    "scipy>=1.18.1",
+    "shapely>=2.2.0",
+]
