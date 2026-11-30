@@ -1,10 +1,16 @@
 """Step 1: build the H3 travel grid for the lower 48 and snap ZCTAs onto it.
 
-Outputs (data/):
-  cells.parquet  - one row per traversable H3 cell: cell, lat, lon, speed_mph, is_highway, is_wilderness_override
-  graph.npz      - sparse adjacency (hours) between traversable cells, CSR
-  zips.parquet   - zip, lat, lon, cell_idx (row in cells.parquet), snap_miles
-  blocked.parquet- land cells removed as non-traversable (wilderness), for mapping/QA
+Every node is a hex of one kind: 0 land (20 mph), 1 highway (60 mph), 2 water, 3 blocked wilderness.
+Three graphs share the same node index:
+  graph_r{RES}.npz          - the real model: only land + highway nodes are connected
+  graph_nowater_r{RES}.npz  - counterfactual: water hexes also crossable at land speed
+  graph_nowild_r{RES}.npz   - counterfactual: wilderness hexes also crossable at land speed
+The counterfactuals are used to attribute delay to water vs wilderness vs lack of freeway.
+
+Other outputs (data/):
+  cells_r{RES}.parquet   - one row per node: cell, lat, lon, kind, speed_mph, is_highway, component, ...
+  zips_r{RES}.parquet    - zip, lat, lon, cell_idx (row in cells parquet), snap_miles
+  blocked_r{RES}.parquet - wilderness hexes removed as non-traversable, for mapping/QA
 """
 import json
 import sys
@@ -93,15 +99,29 @@ def main():
     passable_any = hwy_cells | road_cells
     blocked = (land_cells & wild_cells) - passable_any
     trav = (land_cells - wild_cells) | passable_any
-    cells = sorted(trav)
+
+    # ---- water: lakes, bays and sea within ~50 mi of the US coast (not Canadian/Mexican land)
+    zone = shapely.intersection(shapely.simplify(land, 0.02).buffer(0.75), LOWER48)
+    world = gpd.read_file(RAW / "land.zip").to_crs(4326)
+    world_land = shapely.intersection(world.geometry.union_all(), zone)
+    world_land = shapely.difference(world_land, lakes.geometry.union_all())  # NE land fills in the Great Lakes
+    foreign = shapely.difference(world_land, nation.geometry.union_all())
+    water_cells = cells_from_geom(zone) - land_cells - cells_from_geom(foreign) - trav
+    log(f"water cells (counterfactual only): {len(water_cells):,}")
+
+    cells = sorted(trav | blocked | water_cells)
     idx = {c: i for i, c in enumerate(cells)}
     n = len(cells)
-    is_hwy = np.array([c in hwy_cells for c in cells])
+    kind = np.array([1 if c in hwy_cells else 0 if c in trav else 3 if c in blocked else 2 for c in cells],
+                    dtype=np.int8)
+    is_hwy = kind == 1
+    is_trav = kind <= 1
     speed = np.where(is_hwy, HWY_MPH, LAND_MPH)
     latlon = np.array([h3.cell_to_latlng(c) for c in cells])
-    log(f"traversable cells: {n:,} (highway {is_hwy.sum():,}), blocked wilderness cells: {len(blocked):,}")
+    log(f"nodes: {n:,} = traversable {is_trav.sum():,} (highway {is_hwy.sum():,}) + "
+        f"water {(kind == 2).sum():,} + blocked wilderness {(kind == 3).sum():,}")
 
-    # ---- graph: hex neighbors, cost = center distance * avg(1/speed) (half the edge in each cell)
+    # ---- graphs: hex neighbors, cost = center distance * avg(1/speed) (half the edge in each cell)
     rows, cols = [], []
     for i, c in enumerate(cells):
         for nb in h3.grid_ring(c, 1):
@@ -113,16 +133,26 @@ def main():
     cols = np.array(cols)
     dist = hav_miles(latlon[rows, 0], latlon[rows, 1], latlon[cols, 0], latlon[cols, 1])
     hours = dist * 0.5 * (1 / speed[rows] + 1 / speed[cols])
-    g = sparse.coo_matrix((hours, (rows, cols)), shape=(n, n)).tocsr()
-    g = (g + g.T).tocsr()
-    sparse.save_npz(OUT / f"graph_r{RES}.npz", g)
+
+    def save_graph(name, allowed_kinds):
+        ok = np.isin(kind, allowed_kinds)
+        keep = ok[rows] & ok[cols]
+        g = sparse.coo_matrix((hours[keep], (rows[keep], cols[keep])), shape=(n, n)).tocsr()
+        g = (g + g.T).tocsr()
+        sparse.save_npz(OUT / f"{name}_r{RES}.npz", g)
+        return g, keep.sum()
+
+    g, n_edges = save_graph("graph", [0, 1])
+    save_graph("graph_nowater", [0, 1, 2])
+    save_graph("graph_nowild", [0, 1, 3])
     ncomp, labels = sparse.csgraph.connected_components(g, directed=False)
     comp_sizes = np.bincount(labels)
-    log(f"edges: {len(rows):,}; mean neighbor spacing {dist.mean():.2f} mi; components: {ncomp:,}, "
-        f"largest {comp_sizes.max():,}; cells outside largest: {n - comp_sizes.max():,}")
+    main_size = comp_sizes[labels[is_trav]].max()
+    log(f"real-model edges: {n_edges:,}; mean neighbor spacing {dist.mean():.2f} mi; "
+        f"largest component {main_size:,}; traversable cells outside it: {is_trav.sum() - main_size:,}")
 
     pd.DataFrame({
-        "cell": cells, "lat": latlon[:, 0], "lon": latlon[:, 1], "speed_mph": speed,
+        "cell": cells, "lat": latlon[:, 0], "lon": latlon[:, 1], "kind": kind, "speed_mph": speed,
         "is_highway": is_hwy, "in_wilderness": [c in wild_cells for c in cells],
         "component": labels, "component_size": comp_sizes[labels],
     }).to_parquet(OUT / f"cells_r{RES}.parquet", index=False)
@@ -138,14 +168,14 @@ def main():
     zdf = zdf.rename(columns={"GEOID": "zip", "INTPTLAT": "lat", "INTPTLONG": "lon"})[["zip", "lat", "lon"]]
     zdf = zdf[(zdf.lon > -125) & (zdf.lon < -66.8) & (zdf.lat > 24.3) & (zdf.lat < 49.5)].reset_index(drop=True)
 
-    big = comp_sizes[labels] >= 1000  # prefer snapping onto the mainland-ish network
+    big = (comp_sizes[labels] >= 1000) & is_trav  # prefer snapping onto the mainland-ish network
     cell_idx = np.empty(len(zdf), dtype=np.int64)
     snap = np.empty(len(zdf))
     for k, (lat, lon) in enumerate(zip(zdf.lat.values, zdf.lon.values)):
         home = h3.latlng_to_cell(lat, lon, RES)
         best = None
         for ring in range(0, 25):
-            cand = [idx[c] for c in (h3.grid_ring(home, ring) if ring else [home]) if c in idx]
+            cand = [idx[c] for c in (h3.grid_ring(home, ring) if ring else [home]) if c in trav]
             cand_big = [j for j in cand if big[j]]
             if cand_big or (ring >= 3 and cand):
                 cand = cand_big or cand
@@ -161,8 +191,9 @@ def main():
     log(f"zips: {len(zdf):,}; unique origin cells: {zdf.cell_idx.nunique():,}; "
         f"unsnapped: {(cell_idx < 0).sum()}; snapped >3mi: {(snap > 3).sum()}; "
         f"in small components: {(~big[cell_idx[cell_idx >= 0]]).sum()}")
-    json.dump({"res": RES, "hwy_mph": HWY_MPH, "land_mph": LAND_MPH, "n_cells": n,
-               "n_highway_cells": int(is_hwy.sum()), "n_blocked": len(blocked), "n_zips": len(zdf)},
+    json.dump({"res": RES, "hwy_mph": HWY_MPH, "land_mph": LAND_MPH, "n_nodes": n,
+               "n_traversable": int(is_trav.sum()), "n_highway_cells": int(is_hwy.sum()),
+               "n_water": int((kind == 2).sum()), "n_blocked": len(blocked), "n_zips": len(zdf)},
               open(OUT / f"grid_meta_r{RES}.json", "w"), indent=2)
 
 
