@@ -1,0 +1,13 @@
+{
+  "res": 6,
+  "hwy_mph": 60.0,
+  "mid_mph": 45.0,
+  "land_mph": 20.0,
+  "n_nodes": 234550,
+  "n_traversable": 208256,
+  "n_highway_cells": 30576,
+  "n_mid_cells": 71347,
+  "n_water": 24617,
+  "n_blocked": 1677,
+  "n_zips": 33300
+}

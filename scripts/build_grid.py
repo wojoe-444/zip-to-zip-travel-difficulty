@@ -1,18 +1,17 @@
 """Step 1: build the H3 travel grid for the lower 48 and snap ZCTAs onto it.
 
-Every node is a hex of one kind: 0 land (20 mph), 1 highway (60 mph), 2 water, 3 blocked wilderness.
-Three graphs share the same node index:
-  graph_r{RES}.npz          - the real model: only land + highway nodes are connected
-  graph_nowater_r{RES}.npz  - counterfactual: water hexes also crossable at land speed
-  graph_nowild_r{RES}.npz   - counterfactual: wilderness hexes also crossable at land speed
-The counterfactuals are used to attribute delay to water vs wilderness vs lack of freeway.
-
-Other outputs (data/):
-  cells_r{RES}.parquet   - one row per node: cell, lat, lon, kind, speed_mph, is_highway, component, ...
-  zips_r{RES}.parquet    - zip, lat, lon, cell_idx (row in cells parquet), snap_miles
-  blocked_r{RES}.parquet - wilderness hexes removed as non-traversable, for mapping/QA
+Every node is a hex of one kind: 0 land, 1 freeway, 2 water, 3 blocked wilderness.
+Speeds: freeway hexes 60 mph (TIGER primary roads + OSM divided trunk roads, i.e. expressways),
+highway hexes 45 mph (TIGER secondary roads = US/state highways + other OSM trunk), other land 20 mph.
+Outputs (grid/, committed to the repo so nobody else needs the raw downloads):
+  cells_r{RES}.parquet    - the hex table, one row per node: cell, lat, lon, kind, speed_mph,
+                            is_highway (= freeway), in_wilderness, component, component_size
+  zips_r{RES}.parquet     - zip, lat, lon, cell_idx (row in the hex table), snap_miles
+  grid_meta_r{RES}.json   - counts and speeds
+The routing graphs are derived from the hex table by grid_graph.py (cached in data/).
 """
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -25,13 +24,17 @@ import shapely
 from scipy import sparse
 from shapely.geometry import box, mapping
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling module (python -I skips this)
+from grid_graph import build_graphs  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
-OUT = ROOT / "data"
+OUT = ROOT / "grid"
 
 RES = int(sys.argv[1]) if len(sys.argv) > 1 else 6
-HWY_MPH = 60.0
-LAND_MPH = 20.0
+HWY_MPH = 60.0  # freeways + expressways
+MID_MPH = 45.0  # other US / state highways
+LAND_MPH = 20.0  # everything else
 LOWER48 = box(-125.0, 24.3, -66.8, 49.5)
 EARTH_R_MI = 3958.8
 
@@ -49,6 +52,26 @@ def cells_from_geom(geom, contain="center"):
             continue
         out.update(h3.h3shape_to_cells_experimental(h3.geo_to_h3shape(mapping(g)), RES, contain))
     return out
+
+
+def line_cells(geoms):
+    """Every cell a set of lines passes through (lines densified to ~0.3-0.5 km)."""
+    coords = shapely.get_coordinates(shapely.segmentize(np.asarray(geoms), 0.005))
+    return {h3.latlng_to_cell(lat, lon, RES) for lon, lat in coords}
+
+
+def osm_trunk():
+    """OSM highway=trunk lines split into (divided, undivided). Divided = one-way carriageway or 4+ lanes."""
+    div, other = [], []
+    for f in sorted((RAW / "osm_trunk").glob("*.json")):
+        for w in json.loads(f.read_text()):
+            if len(w["geom"]) < 2:
+                continue
+            t = w["tags"]
+            lanes = re.match(r"\d+", t.get("lanes", ""))
+            divided = t.get("oneway") in ("yes", "-1", "true", "1") or (lanes and int(lanes.group()) >= 4)
+            (div if divided else other).append(shapely.LineString([(lon, lat) for lat, lon in w["geom"]]))
+    return div, other
 
 
 def hav_miles(lat1, lon1, lat2, lon2):
@@ -79,24 +102,36 @@ def main():
     wild_cells = cells_from_geom(wild.geometry.union_all(), contain="full")
     log(f"wilderness polygons: {len(wild):,} -> cells: {len(wild_cells):,}")
 
-    # ---- highways: densify lines, take every cell they pass through
+    # ---- freeways (60 mph): TIGER primary roads + OSM divided trunk (expressways)
     roads = gpd.read_file(RAW / "primaryroads.zip").to_crs(4326)
     roads = roads[roads.intersects(LOWER48)]
-    dense = shapely.segmentize(roads.geometry.values, 0.005)  # ~0.3-0.5 km spacing
-    coords = shapely.get_coordinates(dense)
-    hwy_cells = {h3.latlng_to_cell(lat, lon, RES) for lon, lat in coords}
-    log(f"primary road segments: {len(roads):,} -> highway cells: {len(hwy_cells):,}")
+    trunk_div, trunk_other = osm_trunk()
+    prim_cells = line_cells(roads.geometry.values)
+    hwy_cells = prim_cells | line_cells(trunk_div)
+    log(f"primary road segments: {len(roads):,} -> {len(prim_cells):,} cells; + OSM divided trunk "
+        f"{len(trunk_div):,} ways -> freeway cells: {len(hwy_cells):,}")
+
+    # ---- highways (45 mph): TIGER secondary roads (US / state highways) + undivided OSM trunk
+    sec = []
+    for f in sorted((RAW / "prisecroads").glob("*.zip")):
+        g = gpd.read_file(f).to_crs(4326)
+        sec.append(g[g.MTFCC == "S1200"].geometry.values)
+    sec = np.concatenate(sec)
+    mid_cells = (line_cells(sec) | line_cells(trunk_other)) - hwy_cells
+    log(f"secondary road segments: {len(sec):,} + undivided OSM trunk {len(trunk_other):,} -> "
+        f"45 mph cells: {len(mid_cells):,}")
 
     # ---- connectivity-only roads (Natural Earth, US secondary highways): a mapped road makes a hex
     # passable (at land speed) even if it's water or wilderness -- fixes the Keys, Outer Banks, Cape Cod
     ne = gpd.read_file(RAW / "ne_roads.zip").to_crs(4326)
     ne = ne[(ne.sov_a3 == "USA") & (ne["type"] != "Ferry Route") & ne.intersects(LOWER48)]
     ne_coords = shapely.get_coordinates(shapely.segmentize(ne.geometry.values, 0.005))
-    road_cells = {h3.latlng_to_cell(lat, lon, RES) for lon, lat in ne_coords} - hwy_cells
+    road_cells = {h3.latlng_to_cell(lat, lon, RES) for lon, lat in ne_coords} - hwy_cells - mid_cells
     log(f"natural earth US roads: {len(ne):,} -> connectivity cells: {len(road_cells):,} "
         f"({len(road_cells - land_cells):,} over water, {len(road_cells & wild_cells):,} in wilderness)")
 
-    passable_any = hwy_cells | road_cells
+    # any mapped road makes a hex passable, even over water (bridges, causeways) or inside wilderness
+    passable_any = hwy_cells | mid_cells | road_cells
     blocked = (land_cells & wild_cells) - passable_any
     trav = (land_cells - wild_cells) | passable_any
 
@@ -116,49 +151,26 @@ def main():
                     dtype=np.int8)
     is_hwy = kind == 1
     is_trav = kind <= 1
-    speed = np.where(is_hwy, HWY_MPH, LAND_MPH)
+    is_mid = np.array([c in mid_cells for c in cells]) & (kind == 0)
+    speed = np.where(is_hwy, HWY_MPH, np.where(is_mid, MID_MPH, LAND_MPH))
     latlon = np.array([h3.cell_to_latlng(c) for c in cells])
-    log(f"nodes: {n:,} = traversable {is_trav.sum():,} (highway {is_hwy.sum():,}) + "
+    log(f"nodes: {n:,} = traversable {is_trav.sum():,} (freeway {is_hwy.sum():,}, 45 mph {is_mid.sum():,}) + "
         f"water {(kind == 2).sum():,} + blocked wilderness {(kind == 3).sum():,}")
 
-    # ---- graphs: hex neighbors, cost = center distance * avg(1/speed) (half the edge in each cell)
-    rows, cols = [], []
-    for i, c in enumerate(cells):
-        for nb in h3.grid_ring(c, 1):
-            j = idx.get(nb)
-            if j is not None and j > i:
-                rows.append(i)
-                cols.append(j)
-    rows = np.array(rows)
-    cols = np.array(cols)
-    dist = hav_miles(latlon[rows, 0], latlon[rows, 1], latlon[cols, 0], latlon[cols, 1])
-    hours = dist * 0.5 * (1 / speed[rows] + 1 / speed[cols])
-
-    def save_graph(name, allowed_kinds):
-        ok = np.isin(kind, allowed_kinds)
-        keep = ok[rows] & ok[cols]
-        g = sparse.coo_matrix((hours[keep], (rows[keep], cols[keep])), shape=(n, n)).tocsr()
-        g = (g + g.T).tocsr()
-        sparse.save_npz(OUT / f"{name}_r{RES}.npz", g)
-        return g, keep.sum()
-
-    g, n_edges = save_graph("graph", [0, 1])
-    save_graph("graph_nowater", [0, 1, 2])
-    save_graph("graph_nowild", [0, 1, 3])
+    # ---- connected components of the real graph (zips prefer snapping onto the big network)
+    g = build_graphs(np.array(cells), latlon[:, 0], latlon[:, 1], kind, speed)["graph"]
     ncomp, labels = sparse.csgraph.connected_components(g, directed=False)
     comp_sizes = np.bincount(labels)
     main_size = comp_sizes[labels[is_trav]].max()
-    log(f"real-model edges: {n_edges:,}; mean neighbor spacing {dist.mean():.2f} mi; "
-        f"largest component {main_size:,}; traversable cells outside it: {is_trav.sum() - main_size:,}")
+    log(f"real-model edges: {g.nnz // 2:,}; largest component {main_size:,}; "
+        f"traversable cells outside it: {is_trav.sum() - main_size:,}")
+    OUT.mkdir(exist_ok=True)
 
     pd.DataFrame({
         "cell": cells, "lat": latlon[:, 0], "lon": latlon[:, 1], "kind": kind, "speed_mph": speed,
         "is_highway": is_hwy, "in_wilderness": [c in wild_cells for c in cells],
         "component": labels, "component_size": comp_sizes[labels],
-    }).to_parquet(OUT / f"cells_r{RES}.parquet", index=False)
-    bl = sorted(blocked)
-    bll = np.array([h3.cell_to_latlng(c) for c in bl]) if bl else np.zeros((0, 2))
-    pd.DataFrame({"cell": bl, "lat": bll[:, 0], "lon": bll[:, 1]}).to_parquet(OUT / f"blocked_r{RES}.parquet", index=False)
+    }).to_parquet(OUT / f"cells_r{RES}.parquet", index=False, compression="zstd")
 
     # ---- ZCTAs (lower 48), snapped to nearest traversable cell
     with zipfile.ZipFile(RAW / "gaz_zcta.zip") as z:
@@ -187,12 +199,13 @@ def main():
         cell_idx[k], snap[k] = best
     zdf["cell_idx"] = cell_idx
     zdf["snap_miles"] = snap
-    zdf.to_parquet(OUT / f"zips_r{RES}.parquet", index=False)
+    zdf.to_parquet(OUT / f"zips_r{RES}.parquet", index=False, compression="zstd")
     log(f"zips: {len(zdf):,}; unique origin cells: {zdf.cell_idx.nunique():,}; "
         f"unsnapped: {(cell_idx < 0).sum()}; snapped >3mi: {(snap > 3).sum()}; "
         f"in small components: {(~big[cell_idx[cell_idx >= 0]]).sum()}")
-    json.dump({"res": RES, "hwy_mph": HWY_MPH, "land_mph": LAND_MPH, "n_nodes": n,
+    json.dump({"res": RES, "hwy_mph": HWY_MPH, "mid_mph": MID_MPH, "land_mph": LAND_MPH, "n_nodes": n,
                "n_traversable": int(is_trav.sum()), "n_highway_cells": int(is_hwy.sum()),
+               "n_mid_cells": int(is_mid.sum()),
                "n_water": int((kind == 2).sum()), "n_blocked": len(blocked), "n_zips": len(zdf)},
               open(OUT / f"grid_meta_r{RES}.json", "w"), indent=2)
 

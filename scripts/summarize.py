@@ -6,7 +6,7 @@ import duckdb
 ROOT = Path(__file__).resolve().parents[1]
 T = f"'{(ROOT / 'output' / 'zip_pairs_150mi.parquet').as_posix()}'"
 OUT = ROOT / "output"
-ZIPS = f"'{(ROOT / 'data' / 'zips_r6.parquet').as_posix()}'"
+ZIPS = f"'{(ROOT / 'grid' / 'zips_r6.parquet').as_posix()}'"
 SUMMARY = f"'{(OUT / 'zip_summary.csv').as_posix()}'"
 CO = f"'{(OUT / 'colorado_pairs.csv').as_posix()}'"
 con = duckdb.connect()
@@ -23,7 +23,8 @@ show("counts", f"""SELECT count(*) n, count(circuity) with_value, sum(same_hex::
 show("by distance band", f"""SELECT CASE WHEN crow_miles<10 THEN '00-10' WHEN crow_miles<25 THEN '10-25'
       WHEN crow_miles<50 THEN '25-50' WHEN crow_miles<100 THEN '50-100' ELSE '100-150' END AS miles, count(*) pairs,
     round(median(circuity),2) med_circuity, round(quantile_cont(circuity,0.99),2) p99_circuity,
-    round(avg(freeway_share),2) avg_freeway_share, round(median(ratio),2) med_time_ratio
+    round(avg(freeway_share),2) avg_freeway_share, round(avg(highway_share),2) avg_highway_share,
+    round(median(ratio),2) med_time_ratio
   FROM {T} WHERE circuity IS NOT NULL GROUP BY 1 ORDER BY min(crow_miles)""")
 show("primary factor", f"""SELECT primary_factor, count(*) n, round(100.0*count(*)/sum(count(*)) OVER (),1) pct,
     round(median(ratio),2) med_ratio, round(median(circuity),2) med_circuity
@@ -34,11 +35,11 @@ show("most common factor labels", f"""SELECT factors, count(*) n FROM {T} WHERE 
 # per-zip: everything 25-150 mi away (both directions)
 con.sql(f"""COPY (
   WITH both_dirs AS (
-    SELECT zip_a zip, circuity, freeway_share, ratio, primary_factor, crow_miles FROM {T}
-    UNION ALL SELECT zip_b, circuity, freeway_share, ratio, primary_factor, crow_miles FROM {T})
+    SELECT zip_a zip, circuity, freeway_share, highway_share, ratio, primary_factor, crow_miles FROM {T}
+    UNION ALL SELECT zip_b, circuity, freeway_share, highway_share, ratio, primary_factor, crow_miles FROM {T})
   SELECT b.zip, z.lat, z.lon, count(*) n_pairs_25_150,
          round(median(circuity),3) median_circuity, round(quantile_cont(circuity,0.9),3) p90_circuity,
-         round(avg(freeway_share),3) mean_freeway_share,
+         round(avg(freeway_share),3) mean_freeway_share, round(avg(highway_share),3) mean_highway_share,
          round(median(ratio),3) median_time_ratio,
          round(avg((primary_factor='water')::int),3) pct_water,
          round(avg((primary_factor='wilderness')::int),3) pct_wilderness,
@@ -51,7 +52,8 @@ show("zips with highest median circuity (25-150 mi)", f"SELECT * FROM {SUMMARY} 
 
 # Colorado (ZCTAs 80000-81699) - both ends in CO
 con.sql(f"""COPY (SELECT zip_a, zip_b, round(crow_miles,1) crow_miles, round(route_miles,1) route_miles,
-    round(circuity,3) circuity, round(freeway_share,3) freeway_share, round(drive_hours,2) drive_hours,
+    round(circuity,3) circuity, round(freeway_share,3) freeway_share, round(highway_share,3) highway_share,
+    round(drive_hours,2) drive_hours,
     round(ratio,3) time_ratio, primary_factor, factors
   FROM {T} WHERE zip_a BETWEEN '80000' AND '81699' AND zip_b BETWEEN '80000' AND '81699' ORDER BY zip_a, zip_b)
   TO {CO} (HEADER)""")

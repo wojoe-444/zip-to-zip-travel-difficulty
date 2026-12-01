@@ -3,14 +3,16 @@
 All measures are taken between the two snapped hex centers (so they don't depend on distance):
   circuity       route miles along the fastest modeled route / straight-line miles. Speed-independent:
                  a direct trip reads ~1.1 (hex zig-zag) with or without a freeway.
-  freeway_share  share of those route miles on freeway hexes. 1.0 = straight down the interstate,
-                 0 = all local roads. The "how well is this pair served by infrastructure" column.
-  ratio          time ratio: model hours / straight-line hours at 60 mph (~1.0 freeway, ~3.0 local roads).
+  freeway_share  share of those route miles on freeway hexes (60 mph: interstates + expressways).
+                 1.0 = straight down the interstate. The "how well is this pair served" column.
+  highway_share  share on any highway hex (freeway or 45 mph US/state highway); 1 - this = local roads.
+  ratio          time ratio: model hours / straight-line hours at 60 mph
+                 (~1.0 freeway, ~1.33 two-lane highway, ~3.0 local roads).
   route_miles / drive_hours  = circuity / ratio applied to the zip-centroid distance.
 
 Factor attribution. The time ratio factors exactly as  ratio = circuity x slowness  (slowness =
 60 mph / average route speed), so  log(ratio) = log(circuity) + log(slowness).
-  slowness part   -> no_freeway (local roads instead of interstate)
+  slowness part   -> no_freeway (two-lane highways or local roads instead of freeway)
   circuity part   -> split by geometry: the extra miles the shortest possible *distance* route needs
                      because of water (vs. the same grid with water crossable) -> water; because of
                      roadless wilderness -> wilderness; any detour left is the fastest route swinging
@@ -25,6 +27,7 @@ Usage: python compute_pairs.py [RES] [--test ZIP ZIP ...] [--workers N]
 """
 import argparse
 import os
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -36,6 +39,9 @@ import pyarrow.parquet as pq
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
 from sklearn.neighbors import BallTree
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling module (python -I skips this)
+from grid_graph import GRID, load_graphs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
@@ -71,8 +77,8 @@ def hav_miles(lat1, lon1, lat2, lon2):
     return 2 * EARTH_R_MI * np.arcsin(np.sqrt(a))
 
 
-def route_miles(pred_row, clat, clon, hwy):
-    """(total miles, freeway miles) from the origin to every cell along the fastest-route tree.
+def route_miles(pred_row, clat, clon, hwy, road):
+    """(total, freeway, any-highway) miles from the origin to every cell along the fastest-route tree.
 
     Each hex-to-hex step counts half its length in each hex. Sums use pointer doubling.
     """
@@ -80,12 +86,14 @@ def route_miles(pred_row, clat, clon, hwy):
     p = np.where(pred_row < 0, idx, pred_row)  # origin and unreached cells point to themselves
     w = hav_miles(clat[p], clon[p], clat, clon)  # miles to predecessor (0 for self)
     f = w * 0.5 * (hwy[p] + hwy)
+    h = w * 0.5 * (road[p] + road)
     while True:
         pp = p[p]
         if np.array_equal(pp, p):
-            return w, f
+            return w, f, h
         w = w + w[p]
         f = f + f[p]
+        h = h + h[p]
         p = pp
 
 
@@ -97,20 +105,22 @@ def to_miles(g, clat, clon):
 
 
 def load(res):
-    cells = pd.read_parquet(DATA / f"cells_r{res}.parquet", columns=["lat", "lon", "is_highway"])
-    zips = pd.read_parquet(DATA / f"zips_r{res}.parquet").sort_values("zip").reset_index(drop=True)
+    cells = pd.read_parquet(GRID / f"cells_r{res}.parquet", columns=["lat", "lon", "is_highway", "speed_mph"])
+    zips = pd.read_parquet(GRID / f"zips_r{res}.parquet").sort_values("zip").reset_index(drop=True)
     clat, clon = cells.lat.values, cells.lon.values
-    graphs = {"hours": sparse.load_npz(DATA / f"graph_r{res}.npz")}
-    graphs["miles"] = to_miles(graphs["hours"], clat, clon)
-    graphs["miles_nowater"] = to_miles(sparse.load_npz(DATA / f"graph_nowater_r{res}.npz"), clat, clon)
-    graphs["miles_nowild"] = to_miles(sparse.load_npz(DATA / f"graph_nowild_r{res}.npz"), clat, clon)
+    g = load_graphs(res)
+    graphs = {"hours": g["graph"]}
+    graphs["miles"] = to_miles(g["graph"], clat, clon)
+    graphs["miles_nowater"] = to_miles(g["graph_nowater"], clat, clon)
+    graphs["miles_nowild"] = to_miles(g["graph_nowild"], clat, clon)
     return graphs, cells, zips
 
 
 def make_state(res):
     graphs, cells, zips = load(res)
     return dict(graphs=graphs, clat=cells.lat.values, clon=cells.lon.values,
-                hwy=cells.is_highway.values.astype(np.float64), zips=zips,
+                hwy=cells.is_highway.values.astype(np.float64),
+                road=(cells.speed_mph.values >= 45).astype(np.float64), zips=zips,
                 zlat=zips.lat.values, zlon=zips.lon.values, zcell=zips.cell_idx.values, zip_str=zips.zip.values)
 
 
@@ -131,13 +141,14 @@ def measure(G, origin_cells, ca, cb):
     del t
     rmiles = np.zeros(len(ca))
     fmiles = np.zeros(len(ca))
+    hmiles = np.zeros(len(ca))
     order = np.argsort(rows, kind="stable")
     bounds = np.searchsorted(rows[order], np.arange(len(origin_cells) + 1))
     for k, pr in enumerate(pred):
         sel = order[bounds[k]:bounds[k + 1]]
         if len(sel):
-            m, f = route_miles(pr, G["clat"], G["clon"], G["hwy"])
-            rmiles[sel], fmiles[sel] = m[cb[sel]], f[cb[sel]]
+            m, f, h = route_miles(pr, G["clat"], G["clon"], G["hwy"], G["road"])
+            rmiles[sel], fmiles[sel], hmiles[sel] = m[cb[sel]], f[cb[sel]], h[cb[sel]]
     del pred
     lim = LIMIT_HOURS * 60  # miles
     d_land = dijkstra(g["miles"], directed=False, indices=origin_cells, limit=lim)[rows, cb]
@@ -151,6 +162,7 @@ def measure(G, origin_cells, ca, cb):
         ratio = np.where(ok, hours / ideal, np.nan)
         circuity = np.where(ok, rmiles / hex_crow, np.nan)
         freeway_share = np.where(ok & (rmiles > 0), fmiles / rmiles, np.nan)
+        highway_share = np.where(ok & (rmiles > 0), hmiles / rmiles, np.nan)
         # log split: detour (circuity) vs slowness; detour split by forced extra shortest-distance miles
         total_log = np.log(np.maximum(ratio, 1.0))
         detour_log = np.clip(np.log(np.maximum(circuity, 1.0)), 0, total_log)
@@ -175,6 +187,7 @@ def measure(G, origin_cells, ca, cb):
     shares[:, direct] = np.nan  # direct-freeway trips have nothing to attribute
     label_null = ~(ok | unreachable)  # same hex
     return dict(hex_crow=hex_crow, hours=hours, ratio=ratio, circuity=circuity, freeway_share=freeway_share,
+                highway_share=highway_share,
                 shares=shares, primary=primary, text=text, null=~ok, label_null=label_null)
 
 
@@ -207,6 +220,7 @@ def run_batch(args):
         "route_miles": f32(m["circuity"] * crow),
         "circuity": f32(m["circuity"]),
         "freeway_share": f32(m["freeway_share"]),
+        "highway_share": f32(m["highway_share"]),
         "drive_hours": f32(m["ratio"] * crow / 60.0),
         "ratio": f32(m["ratio"]),
         "primary_factor": cat(m["primary"], PRIMARY),
@@ -231,6 +245,7 @@ def test(res, pairs):
         crow = hav_miles(z.loc[a, "lat"], z.loc[a, "lon"], z.loc[b, "lat"], z.loc[b, "lon"])
         print(f"{a}->{b}: crow {crow:6.1f} mi | {m['hours'][0]:5.2f} h | ratio {m['ratio'][0]:5.2f} | "
               f"circuity {m['circuity'][0]:4.2f} | freeway {m['freeway_share'][0]:4.0%} | "
+              f"highway {m['highway_share'][0]:4.0%} | "
               f"{PRIMARY[m['primary'][0]]:>14}: {FACTOR_TEXT[m['text'][0]]}  ({dt * 1000:.0f} ms)")
 
 
